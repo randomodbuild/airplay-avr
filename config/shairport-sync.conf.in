@@ -21,10 +21,21 @@ alsa = {
 };
 
 sessioncontrol = {
-  // Wake the receiver and switch it to the Pi before the music starts; after
-  // IDLE_MINUTES without playing, offer it standby (only if AUTO_STANDBY=yes).
-  run_this_before_entering_active_state = "$bindir/airplay-avr-wake";
+  // Wake the receiver and switch it to the Pi every time a stream starts (a
+  // phone connecting, or reconnecting), before the music plays. Pressing play
+  // after a pause is handled by airplay-avr's daemon, from the events below.
+  // After IDLE_MINUTES without playing, offer the receiver standby (only if
+  // AUTO_STANDBY=yes).
+  run_this_before_play_begins = "$bindir/airplay-avr-wake";
   run_this_after_exiting_active_state = "$bindir/airplay-avr sleep";
   active_state_timeout = $idle;
   wait_for_completion = "yes";
+};
+
+metadata = {
+  // Play, pause and stream events for airplay-avr's daemon, over local UDP.
+  enabled = "yes";
+  include_cover_art = "no";
+  socket_address = "127.0.0.1";
+  socket_port = $port;
 };

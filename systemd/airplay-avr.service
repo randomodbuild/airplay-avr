@@ -1,11 +1,11 @@
 [Unit]
-Description=airplay-avr: two-way volume sync between AirPlay and the AV receiver
+Description=airplay-avr: volume sync and input watch between AirPlay and the AV receiver
 Documentation=https://github.com/randomodbuild/airplay-avr
 Wants=network-online.target
 After=network-online.target shairport-sync.service
 
 [Service]
-ExecStart=/usr/local/bin/airplay-avr volumed
+ExecStart=/usr/local/bin/airplay-avr daemon
 User=shairport-sync
 Restart=on-failure
 RestartSec=5

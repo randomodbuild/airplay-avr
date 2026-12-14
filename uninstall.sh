@@ -26,8 +26,9 @@ UNITS=/etc/systemd/system
 SHAIRPORT_CONF=/etc/shairport-sync.conf
 
 echo "==> Removing airplay-avr"
-systemctl disable --now airplay-avr-volume.service airplay-avr-update.timer 2>/dev/null || true
-rm -f "$UNITS/airplay-avr-volume.service" "$UNITS/airplay-avr-update.service" \
+systemctl disable --now airplay-avr.service airplay-avr-volume.service airplay-avr-update.timer \
+  2>/dev/null || true
+rm -f "$UNITS/airplay-avr.service" "$UNITS/airplay-avr-volume.service" "$UNITS/airplay-avr-update.service" \
       "$UNITS/airplay-avr-update.timer"
 for dropin in "$UNITS"/*.d/airplay-avr.conf; do
   [ -e "$dropin" ] || continue

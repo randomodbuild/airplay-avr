@@ -26,9 +26,12 @@ switch_input() {
   addr=$(cec 2>/dev/null | sed -n 's/^[[:space:]]*Physical Address[[:space:]]*:[[:space:]]*//p' | head -n 1)
   case "$addr" in
     ""|f.f*) ;;
-    *) cec --active-source phys-addr="$addr" >/dev/null 2>&1 ;;
+    *) cec --active-source phys-addr="$addr" >/dev/null 2>&1 &&
+         "$BIN/airplay-avr-volume" sync ;;    # tell the daemon: on the Pi's input now
   esac
-  "$BIN/airplay-avr" select
+  # Network check too, unless there's no network control (Python costs ~2 s of
+  # a Pi 1's CPU just to start).
+  [ "$(setting RECEIVER_CONTROL)" = none ] || "$BIN/airplay-avr" select
 }
 
 if grep -qs '^connected' /sys/class/drm/card*-HDMI-A-*/status &&

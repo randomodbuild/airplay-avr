@@ -7,6 +7,8 @@
 #                                 branch (run weekly by airplay-avr-update.timer)
 #   airplay-avr-update --check    only say what would be rebuilt
 #   airplay-avr-update --force    rebuild both now, even if nothing changed
+#   airplay-avr-update --flags    rebuild only what airplay-avr now builds with
+#                                 other configure options (run by install.sh)
 #   airplay-avr-update --install  first build and install (run by install.sh)
 #
 # Stays on the installed major version (a new major can need config changes).
@@ -25,14 +27,14 @@ BAD=.airplay-avr-bad         # commit that built but didn't run; not retried
 # name | repository | stable branch | configure flags
 REPOS=(
   "nqptp|https://github.com/mikebrady/nqptp.git|main|--with-systemd-startup"
-  "shairport-sync|https://github.com/mikebrady/shairport-sync.git|master|--sysconfdir=/etc --with-alsa --with-soxr --with-avahi --with-ssl=openssl --with-systemd-startup --with-airplay-2 --with-dbus-interface"
+  "shairport-sync|https://github.com/mikebrady/shairport-sync.git|master|--sysconfdir=/etc --with-alsa --with-soxr --with-avahi --with-ssl=openssl --with-systemd-startup --with-airplay-2 --with-dbus-interface --with-metadata-multicast"
 )
 
 log() { echo "$*"; logger -t airplay-avr-update -- "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
-case "$MODE" in ""|--check|--force|--install) ;; *) die "unknown option: $MODE" ;; esac
+case "$MODE" in ""|--check|--force|--flags|--install) ;; *) die "unknown option: $MODE" ;; esac
 
 busy() { ! "$BIN/airplay-avr-idle"; }   # someone is listening
 
@@ -94,6 +96,10 @@ for entry in "${REPOS[@]}"; do
   new="$(git -C "$dir" rev-parse "origin/$branch")"
   OLD[$name]=$old; NEW[$name]=$new
   built_flags="$(cat "$dir/$FLAGS" 2>/dev/null || echo "$flags")"
+  if [ "$MODE" = --flags ] && [ "$built_flags" = "$flags" ]; then
+    log "$name: built with the right options"
+    continue
+  fi
   if [ "$old" = "$new" ] && [ "$built_flags" = "$flags" ] && [ "$MODE" != --force ]; then
     log "$name: up to date ($(describe "$name" "$old"))"
     continue

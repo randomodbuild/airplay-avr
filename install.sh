@@ -87,6 +87,8 @@ if [ "$REBUILD" = 1 ] || ! airplay2_ready; then
   "$BIN/airplay-avr-update" --install
 else
   step "shairport-sync $("$BIN/shairport-sync" -V | cut -d- -f1) with AirPlay 2 is already installed (--rebuild to build again)"
+  # This version of airplay-avr may need it built with other options.
+  "$BIN/airplay-avr-update" --flags || echo "Rebuild failed; keeping the current build."
 fi
 
 # ------------------------------------------------------------------ settings --
@@ -109,12 +111,16 @@ fi
 
 # ------------------------------------------------------------------ services --
 step "Starting AirPlay"
-install -m 0644 "$HERE/systemd/airplay-avr-volume.service" "$UNITS/"
+if [ -f "$UNITS/airplay-avr-volume.service" ]; then    # 1.0 name of airplay-avr.service
+  systemctl disable --now airplay-avr-volume.service 2>/dev/null || true
+  rm -f "$UNITS/airplay-avr-volume.service"
+fi
+install -m 0644 "$HERE/systemd/airplay-avr.service" "$UNITS/"
 for unit in nqptp.service shairport-sync.service avahi-daemon.service; do
   install -D -m 0644 "$HERE/systemd/dropins/$unit.d/airplay-avr.conf" "$UNITS/$unit.d/airplay-avr.conf"
 done
 systemctl daemon-reload
-systemctl enable nqptp shairport-sync airplay-avr-volume
+systemctl enable nqptp shairport-sync airplay-avr
 systemctl restart nqptp
 "$BIN/airplay-avr" configure --restart
 

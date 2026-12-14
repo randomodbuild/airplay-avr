@@ -3,8 +3,9 @@
  *
  * shairport-sync runs this, and waits for it, on every AirPlay volume change,
  * with the new volume as the argument: 0.0 (top of the phone's slider) down to
- * -30.0, or -144.0 for mute. It is also run as "airplay-avr-volume sync".
- * The argument goes to "airplay-avr volumed" over local UDP and this returns at
+ * -30.0, or -144.0 for mute. The wake hook also runs it as
+ * "airplay-avr-volume sync" once the receiver is on the Pi's input. The
+ * argument goes to "airplay-avr daemon" over local UDP and this returns at
  * once; if the daemon isn't running, the message is simply dropped.
  *
  * It's C because shairport-sync waits for it: a shell script costs ~65 ms per

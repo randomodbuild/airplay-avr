@@ -5,11 +5,19 @@ have AirPlay 2, and make it act like the AirPlay built into a newer one:
 
 - **Turns the receiver on and switches it to the Pi** when you press play, over
   HDMI-CEC, with network control as a backup. If the receiver is already on, the
-  music starts right away and the input switch happens in the background.
+  music starts right away and the input switch happens in the background. It
+  does this every time a phone connects, and when you press play after a pause.
 - **Two-way volume sync.** Your phone's volume slider sets the receiver's own
   volume, and the receiver's knob or remote moves the slider on your phone. It
   feels the same as a receiver with native AirPlay. The Pi always sends
-  full-level audio, so you never lose resolution to digital attenuation.
+  full-level audio, so you never lose resolution to digital attenuation. It
+  works over the network with Onkyo, Integra and Onkyo-made Pioneer receivers
+  (instant), and over HDMI-CEC with any receiver that supports CEC volume
+  control, which takes over when the network is down. Your phone at zero turns
+  the receiver down to the minimum and mutes it.
+- **Notices when you switch the receiver away.** Switch it to another input (or
+  turn it off) while AirPlay plays, and the Pi pauses your phone. Switch back to
+  the Pi and the music picks up again.
 - **Optional auto-standby** once AirPlay has been idle for a while, but only if
   the receiver is still on the Pi's input, so it never cuts off the TV.
 - **Looks after itself.** Nightly OS security updates and a weekly rebuild of
@@ -30,12 +38,16 @@ There's a short write-up, with a photo of the setup, on my blog:
 - A Raspberry Pi with Raspberry Pi OS (Lite is fine), 32- or 64-bit, bookworm
   or newer, on the same network as your phone. Wired Ethernet is best on a Pi 1.
 - An HDMI cable from the Pi into the receiver.
-- **For volume sync and network control:** an Onkyo, Integra or Onkyo-made
-  Pioneer receiver on the network. These speak eISCP, the protocol behind the
-  Onkyo Remote app. Turn on *Network Standby* in its setup menu, so it listens
-  while it's off.
-- Any other receiver with HDMI-CEC still gets power-on and input switching
-  (`RECEIVER_CONTROL=none`). The Pi then sets the volume itself.
+- HDMI-CEC turned on in the receiver (Onkyo calls it *HDMI Control (RIHD)*).
+  That's enough for power-on, input switching, pausing when you switch away,
+  and volume sync on receivers that support CEC volume control (most do),
+  though CEC can only step the volume like a remote (about 4 steps a second).
+- **Optional, for network control:** an Onkyo, Integra or Onkyo-made Pioneer
+  receiver on the network. These speak eISCP, the protocol behind the Onkyo
+  Remote app. It sets the volume instantly, and backs up power-on and input
+  switching. Turn on *Network Standby* in its setup menu, so it listens while
+  it's off. A wired connection is more reliable than the receiver's Wi-Fi.
+  Without it, set `RECEIVER_CONTROL=none`.
 
 Tested on a Raspberry Pi 1 Model B (Raspberry Pi OS Lite 32-bit, trixie) with an
 Onkyo TX-NR616 on its Wi-Fi adapter.
@@ -86,7 +98,9 @@ Everything is in `/etc/default/airplay-avr`. Apply changes with
 | `RECEIVER_INPUT` | | eISCP code of the Pi's input: `10` BD/DVD, `01` CBL/SAT, `00` STB/DVR, `02` GAME, `05` PC, `03` AUX |
 | `AUTO_STANDBY` | `no` | `yes` = standby after `IDLE_MINUTES` idle, if still on the Pi's input |
 | `IDLE_MINUTES` | `15` | |
-| `VOLUME_SYNC` | `yes` | Two-way volume sync (network control only) |
+| `SWITCH_AWAY` | `pause-resume` | Receiver switched away (or off) while AirPlay plays: `pause-resume` pauses, and switching back resumes; `pause`; `nothing` |
+| `VOLUME_SYNC` | `yes` | Two-way volume sync |
+| `VOLUME_CONTROL` | `auto` | `network` (eISCP), `cec`, or `auto`: the network while it's reachable, else HDMI-CEC |
 | `VOLUME_MIN` / `VOLUME_MAX` | `20` / `60` | Receiver volume at the bottom and top of the phone's slider |
 | `VOLUME_DEBUG` | `no` | Log every volume change |
 | `LATENCY_OFFSET` | `0.0` | Seconds; see [Latency](#latency) |
@@ -114,33 +128,58 @@ the audio buffer.
 ## How it works
 
 ```
- iPhone / Mac ──AirPlay 2──▶ shairport-sync ──HDMI audio──▶ receiver
-                               │ hooks                         ▲  │
-                               ▼                               │  │ volume reports
-   airplay-avr-wake ─── HDMI-CEC power on / active source ─────┤  │ (knob, remote)
-   airplay-avr-volume ──UDP──▶ airplay-avr volumed ── eISCP ───┘◀─┘
-                                    │
-                                    └── D-Bus ──▶ shairport-sync ──▶ phone's slider
+ iPhone / Mac ──AirPlay 2──▶ shairport-sync ──HDMI audio──────────▶ receiver
+                               │ hooks, metadata                      ▲  │
+                               ▼                                      │  │ input changes,
+   airplay-avr-wake ─── HDMI-CEC power on / active source ────────────┤  │ volume
+   airplay-avr-volume ─UDP─▶ airplay-avr daemon ── eISCP or HDMI-CEC ──┘◀─┘
+   (play/pause events) ─UDP─▶     │
+                                  └── D-Bus ──▶ shairport-sync ──▶ phone (slider, pause/play)
 ```
 
-- **Power and input.** When playback starts, shairport-sync runs
-  `airplay-avr-wake` and holds the music until it exits. It's a shell script,
-  because Python alone takes about 2 seconds to start on a Pi 1. If the receiver
-  is already on, the music starts at once and the input switch runs in the
-  background. If the receiver is off, the HDMI-CEC power-on goes out
-  immediately, then `airplay-avr wake` waits for the HDMI link. It also sends a
-  network power-on and switches the input over both CEC and the network.
+- **Power and input.** Each time a stream starts (a phone connecting or
+  reconnecting), shairport-sync runs `airplay-avr-wake` and holds the music
+  until it exits. It's a shell script, because Python alone takes about 2
+  seconds to start on a Pi 1. If the receiver is already on, the music starts at
+  once and the input switch runs in the background. If the receiver is off, the
+  HDMI-CEC power-on goes out immediately, then `airplay-avr wake` waits for the
+  HDMI link. It also sends a network power-on and switches the input over both
+  CEC and the network.
+- **The daemon** (`airplay-avr daemon`, run by `airplay-avr.service`) hears
+  shairport-sync's play and pause events and every volume change over local
+  UDP, and listens on HDMI-CEC. Receivers announce an input change there
+  (*Routing Change*), so the daemon knows when the receiver leaves the Pi, and
+  pauses the phone through shairport-sync's D-Bus interface. When you press play
+  again, or the receiver comes back to the Pi, it switches or resumes.
 - **Phone → receiver.** shairport-sync runs `airplay-avr-volume` (a tiny C
   program; a shell script cost about 65 ms per step on a Pi 1) on every volume
-  change. It passes the change to the `airplay-avr volumed` daemon over local
-  UDP. The daemon keeps a connection to the receiver open and sends the new
-  level within a few milliseconds. The receiver takes about 0.2 s to confirm
-  each command. If changes arrive faster than that, the daemon waits for the
-  confirmation and then sends only the newest level, so a fast slider drag never
-  builds a queue.
-- **Receiver → phone.** The receiver reports every knob or remote change on
-  that same connection. The daemon passes it to shairport-sync's D-Bus
-  interface, which sends the phone an AirPlay 2 volume notification, as a
+  change, which passes it to the daemon. Over the network it sends the new
+  level in a single command; the receiver takes about 0.2 s to confirm, and the
+  daemon sends only the newest level, so a fast slider drag never builds a
+  queue. A thread keeps the network connection open, reconnecting in the
+  background, and while it's down the daemon uses HDMI-CEC instead. There it
+  presses the receiver's volume keys one at a time, always heading for the
+  newest level, because CEC before version 2.0 can't set a volume directly
+  (the TX-NR616 rejects the 2.0 command). Pressed back to back, a receiver
+  merges some presses and auto-repeats others, so the daemon spaces them 60 ms
+  apart (about 4.7 steps a second on a TX-NR616, every press counted) and
+  checks the real level every 8 presses. The phone's level is the one that counts:
+  the daemon keeps pressing until the receiver reports it, and if the receiver
+  stops moving (a volume limit, say), it tries again later rather than moving
+  the phone's slider.
+- **Phone at zero** turns the receiver down to `VOLUME_MIN` and mutes it, so
+  raising the phone again starts quietly. Over the network both are instant.
+  Over HDMI-CEC the daemon uses *Mute Function* and *Restore Volume Function*,
+  which are explicit, unlike the mute key, which toggles. Most receivers unmute
+  as soon as a volume key is pressed (the TX-NR616 does), so the daemon fades
+  the receiver down first and mutes it at the bottom. On a receiver that stays
+  muted, it mutes at once and steps down silently. It learns which kind it has
+  the first time.
+- **Receiver → phone.** Over the network, the receiver reports every change
+  on the open connection. Over HDMI-CEC, the daemon asks the receiver for its
+  volume every second while AirPlay plays (every 0.3 s while the knob is
+  turning). Either way, the daemon passes the change to shairport-sync's
+  D-Bus interface, which sends the phone an AirPlay 2 volume notification, as a
   HomePod does. The D-Bus calls run on their own thread, always with the newest
   value.
 - **No echo fights.** Each side echoes the other: shairport-sync reports a
@@ -180,7 +219,12 @@ Skip all of this with `./install.sh --no-auto-update`.
 ## Troubleshooting
 
 - **Volume or input switching doesn't work.**
-  - Run `airplay-avr status`.
+  - Run `airplay-avr status`. Over HDMI-CEC it should show the receiver's
+    volume; if it says the receiver doesn't report it, use
+    `VOLUME_CONTROL=network` (Onkyo) or `VOLUME_SYNC=no`.
+  - Volume slow to follow big moves: that's HDMI-CEC stepping, used while the
+    receiver isn't reachable on the network. `journalctl -t airplay-avr` logs
+    when the network connection comes and goes.
   - If "receiver not reachable", turn on Network Standby on the receiver and
     set `RECEIVER_HOST`. Discovery can't cross subnets: a receiver on a separate
     Wi-Fi network needs its address set, ideally with a DHCP reservation.
@@ -190,14 +234,14 @@ Skip all of this with `./install.sh --no-auto-update`.
   - `airplay-avr status` should show a CEC physical address while the receiver
     is on.
 - **The phone's slider doesn't follow the knob.**
-  - Check that `RECEIVER_INPUT` is set and that the receiver is on that input.
-    The sync only runs while the Pi is the active source.
+  - The sync only runs while the receiver is on the Pi's input. With network
+    volume, check that `RECEIVER_INPUT` is set.
 - **Dropouts.**
   - Use Ethernet if you can.
   - Raise `LATENCY_OFFSET` toward 0.
   - On a Pi 1, use `--overclock`.
-- **See every volume step:** set `VOLUME_DEBUG=yes`, then run
-  `sudo systemctl restart airplay-avr-volume` and
+- **See every volume step and HDMI-CEC message:** set `VOLUME_DEBUG=yes`,
+  then run `sudo systemctl restart airplay-avr` and
   `journalctl -t airplay-avr -f`.
 
 ## Uninstall
@@ -213,9 +257,11 @@ sudo ./uninstall.sh --all      # remove shairport-sync and nqptp too
 python3 -m unittest discover -s tests -v
 ```
 
-The volume-sync decisions live in the I/O-free `VolumeSync` class, and the tests
-cover them. Support for other brands (Denon/Marantz over telnet, Yamaha YNCA,
-...) would need a counterpart to the `Receiver` class, and contributions are welcome.
+The volume-sync decisions live in the I/O-free `VolumeSync` class, and what to
+do when the receiver changes input in `InputWatch`; the tests cover both, and
+the daemon's choice between the network and HDMI-CEC. Support for other brands
+(Denon/Marantz over telnet, Yamaha YNCA, ...) would need a counterpart to the
+`Receiver` class, and contributions are welcome.
 
 ## License
 
