@@ -22,6 +22,9 @@ AirPlay itself is [shairport-sync](https://github.com/mikebrady/shairport-sync)
 with [nqptp](https://github.com/mikebrady/nqptp), built from source with AirPlay
 2 support. airplay-avr is the glue between them and the receiver.
 
+There's a short write-up, with a photo of the setup, on my blog:
+[Adding AirPlay 2 to my old Onkyo receiver with an original Raspberry Pi](https://www.randomodbuild.com/posts/airplay-avr/).
+
 ## Requirements
 
 - A Raspberry Pi with Raspberry Pi OS (Lite is fine), 32- or 64-bit, bookworm
