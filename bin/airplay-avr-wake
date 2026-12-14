@@ -1,0 +1,42 @@
+#!/bin/sh
+# shairport-sync runs this when playback starts, and holds the music until it
+# exits. Python takes about 2 s just to start on a Pi 1, so the part that decides
+# how long the music waits is plain shell; "airplay-avr wake" does the rest.
+#
+#  - Receiver already on: let the music start now, and switch the receiver to
+#    the Pi in the background (HDMI-CEC first, then a network check).
+#  - Receiver off: send the HDMI-CEC power-on at once, then wait while
+#    "airplay-avr wake" makes sure it's up (network power-on as a backup), so
+#    the start of the song isn't lost while the receiver boots.
+BIN=$(dirname "$0")
+CONF=${AIRPLAY_AVR_CONF:-/etc/default/airplay-avr}
+RECEIVER=5      # HDMI-CEC logical address of an AV receiver
+
+setting() {     # KEY -> its value in the settings file (last one wins)
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" 2>/dev/null |
+    tail -n 1 | sed 's/[[:space:]]#.*//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/'
+}
+
+DEV=$(setting CEC_DEVICE)
+DEV=${DEV:-/dev/cec0}
+[ -e "$DEV" ] || exec "$BIN/airplay-avr" wake     # no HDMI-CEC: network only
+cec() { cec-ctl -d "$DEV" "$@"; }
+
+switch_input() {
+  addr=$(cec 2>/dev/null | sed -n 's/^[[:space:]]*Physical Address[[:space:]]*:[[:space:]]*//p' | head -n 1)
+  case "$addr" in
+    ""|f.f*) ;;
+    *) cec --active-source phys-addr="$addr" >/dev/null 2>&1 ;;
+  esac
+  "$BIN/airplay-avr" select
+}
+
+if grep -qs '^connected' /sys/class/drm/card*-HDMI-A-*/status &&
+   cec --to "$RECEIVER" --give-device-power-status 2>/dev/null | grep -q 'pwr-state: on'; then
+  ( switch_input ) </dev/null >/dev/null 2>&1 &
+  exit 0
+fi
+
+cec --to "$RECEIVER" --user-control-pressed ui-cmd=power-on-function >/dev/null 2>&1
+cec --to "$RECEIVER" --user-control-released >/dev/null 2>&1
+exec "$BIN/airplay-avr" wake

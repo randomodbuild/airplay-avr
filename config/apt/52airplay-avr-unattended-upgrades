@@ -1,0 +1,20 @@
+// airplay-avr: install stable and security updates every night, unattended.
+// 32-bit Raspberry Pi OS has no separate security archive (fixes land in the
+// regular Raspbian and Raspberry Pi archives); 64-bit uses Debian's archives.
+// Patterns that match no configured source are ignored.
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename},label=Debian";
+        "origin=Debian,codename=${distro_codename}-updates,label=Debian";
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+        "origin=Raspbian,codename=${distro_codename},label=Raspbian";
+        "origin=Raspberry Pi Foundation,codename=${distro_codename},label=Raspberry Pi Foundation";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+// Updates run at night (see the apt-daily-upgrade.timer drop-in), so reboot
+// right away when one needs it, e.g. a new kernel.
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "now";
+Unattended-Upgrade::SyslogEnable "true";
+// Keep locally edited config files instead of stalling on a question.
+Dpkg::Options { "--force-confdef"; "--force-confold"; };

@@ -1,0 +1,1076 @@
+#!/usr/bin/python3 -IS
+"""airplay-avr: make a shairport-sync AirPlay 2 receiver on a Raspberry Pi act
+like the AirPlay built into an AV receiver.
+
+usage: airplay-avr COMMAND [ARGS]
+
+  status              what the Pi can see: AirPlay, HDMI, HDMI-CEC, network control
+  discover [--save]   list Onkyo / Integra / Pioneer receivers on the network
+                      (--save: put the only one found into the settings)
+  configure [--restart]
+                      write /etc/shairport-sync.conf from the settings
+                      (--restart: restart AirPlay now so they take effect)
+  set KEY VALUE       change one setting in /etc/default/airplay-avr
+  send CMD...         send raw eISCP commands, e.g.  airplay-avr send PWR01
+  query CMD           print one receiver status, e.g.  airplay-avr query SLI
+  version             print the version
+
+Run for you by shairport-sync and systemd:
+  wake                turn the receiver on and switch it to the Pi (from airplay-avr-wake)
+  select              switch the receiver to the Pi's input, over the network
+  sleep               standby once AirPlay has been idle, if AUTO_STANDBY=yes
+  volumed             two-way volume sync daemon (airplay-avr-volume.service)
+
+Settings: /etc/default/airplay-avr     Log: journalctl -t airplay-avr
+"""
+import glob
+import os
+import socket
+import struct
+import sys
+import syslog
+import time
+
+VERSION = "1.0.0"
+CONF_FILE = os.environ.get("AIRPLAY_AVR_CONF", "/etc/default/airplay-avr")
+STATE_DIR = os.environ.get("AIRPLAY_AVR_STATE", "/var/lib/airplay-avr")
+SHARE_DIR = os.environ.get("AIRPLAY_AVR_SHARE", "/usr/local/share/airplay-avr")
+BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+CACHE_FILE = os.path.join(STATE_DIR, "receiver")
+SHAIRPORT_CONF = "/etc/shairport-sync.conf"
+MARKER = "Written by airplay-avr"   # first line of the shairport-sync.conf we write
+EISCP_PORT = 60128                  # Onkyo network control
+AIRPLAY_PORT = 7000
+VOLUME_PORT = 50011                 # airplay-avr-volume -> volumed, on 127.0.0.1 only
+AUDIO_SYSTEM = "5"                  # HDMI-CEC logical address of an AV receiver
+CEC_DEV = "/dev/cec0"               # set from CEC_DEVICE in main()
+
+DEFAULTS = {
+    "AIRPLAY_NAME": "",
+    "RECEIVER_CONTROL": "onkyo",
+    "RECEIVER_HOST": "",
+    "RECEIVER_ID": "",
+    "RECEIVER_INPUT": "",
+    "AUTO_STANDBY": "no",
+    "IDLE_MINUTES": "15",
+    "VOLUME_SYNC": "yes",
+    "VOLUME_MIN": "20",
+    "VOLUME_MAX": "60",
+    "VOLUME_DEBUG": "no",
+    "LATENCY_OFFSET": "0.0",
+    "AUDIO_DEVICE": "",
+    "CEC_DEVICE": "/dev/cec0",
+    "CEC_NAME": "AirPlay",
+}
+
+
+def log(msg):
+    syslog.openlog("airplay-avr")
+    syslog.syslog(msg)
+    if sys.stderr.isatty():
+        print(msg, file=sys.stderr)
+
+
+# ------------------------------------------------------------- settings ----
+
+def parse_settings(text):
+    """KEY=value lines, as in /etc/default files. Quotes are optional; # starts
+    a comment, except inside quotes."""
+    conf = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if value[:1] in ('"', "'"):
+            end = value.find(value[0], 1)
+            value = value[1:end] if end > 0 else value[1:]
+        else:
+            value = value.split("#", 1)[0].strip()
+        conf[key] = value
+    return conf
+
+
+def load_conf(path=None):
+    conf = dict(DEFAULTS)
+    try:
+        with open(path or CONF_FILE) as f:
+            conf.update(parse_settings(f.read()))
+    except OSError:
+        pass
+    return conf
+
+
+def flag(conf, key):
+    return conf.get(key, DEFAULTS.get(key, "")).strip().lower() in ("yes", "true", "on", "1")
+
+
+def number(conf, key, kind=int):
+    try:
+        return kind(conf.get(key, ""))
+    except ValueError:
+        return kind(DEFAULTS[key])
+
+
+def network_control(conf):
+    return conf.get("RECEIVER_CONTROL", "onkyo").strip().lower() == "onkyo"
+
+
+def set_setting(path, key, value):
+    """Set KEY=value in a settings file, replacing the existing line if any."""
+    if not key.isidentifier() or not key.isupper():
+        raise ValueError(f"not a setting name: {key}")
+    if '"' in value or "\n" in value:
+        raise ValueError('values can\'t contain " or line breaks')
+    rendered = f'{key}="{value}"' if (not value or any(c in value for c in " #'\\$`")) else f"{key}={value}"
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith(key + "=") or line.strip().startswith(key + " ="):
+            lines[i] = rendered
+            break
+    else:
+        lines.append(rendered)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------- eISCP (network control) ----
+
+def packet(cmd, unit="1"):
+    data = f"!{unit}{cmd}\r".encode()
+    return b"ISCP" + struct.pack(">IIB3x", 16, len(data), 1) + data
+
+
+def parse(buf):
+    """Split complete eISCP packets off the front of buf -> (messages, rest)."""
+    msgs = []
+    while len(buf) >= 16 and buf[:4] == b"ISCP":
+        hsize, dsize = struct.unpack(">II", buf[4:12])
+        if len(buf) < hsize + dsize:
+            break
+        body = buf[hsize:hsize + dsize].decode("ascii", "replace")
+        msgs.append(body.rstrip("\x19\x1a\r\n\x00"))
+        buf = buf[hsize + dsize:]
+    if len(buf) >= 4 and buf[:4] != b"ISCP":
+        buf = buf[buf.find(b"ISCP"):] if b"ISCP" in buf else b""   # resync after garbage
+    return msgs, buf
+
+
+def parse_ecn(msg):
+    """A discovery reply, '!1ECNTX-NR616/60128/DX/0009B0123456', as a dict."""
+    if len(msg) < 5 or msg[2:5] != "ECN":
+        return None
+    parts = msg[5:].split("/")
+    if len(parts) < 4:
+        return None
+    return {"model": parts[0], "port": parts[1], "region": parts[2],
+            "id": parts[3].strip().upper()}
+
+
+def parse_level(value):
+    """An MVL value ('3E') as a number, or None ('N/A' in standby)."""
+    try:
+        return int(value, 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def discover_all(timeout=1.5):
+    """Broadcast an eISCP discovery query; every receiver that answers, as dicts."""
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.25)
+    try:
+        s.sendto(packet("ECNQSTN", "x"), ("255.255.255.255", EISCP_PORT))
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                data, addr = s.recvfrom(1024)
+            except socket.timeout:
+                continue
+            for msg in parse(data)[0]:
+                info = parse_ecn(msg)
+                if info:
+                    info["ip"] = addr[0]
+                    found[addr[0]] = info
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return list(found.values())
+
+
+def mac_of(ip):
+    """The MAC address the kernel has for ip, as 12 upper-case hex digits."""
+    try:
+        with open("/proc/net/arp") as f:
+            for line in f.readlines()[1:]:
+                parts = line.split()
+                if parts and parts[0] == ip:
+                    return parts[3].replace(":", "").upper()
+    except OSError:
+        pass
+    return ""
+
+
+def keepalive(sock):
+    """Notice within a minute or so if the receiver drops off the network."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
+class Receiver:
+    """Network control (eISCP) of an Onkyo, Integra or Onkyo-made Pioneer
+    receiver. The receiver reports every change (power, input, volume) to all
+    open connections unasked; those reports collect in .events."""
+
+    def __init__(self, conf):
+        self.host = conf.get("RECEIVER_HOST", "").strip()
+        self.ident = conf.get("RECEIVER_ID", "").replace(":", "").replace("-", "").strip().upper()
+        self.sock = None
+        self.buf = b""
+        self.state = {}         # latest value of everything the receiver reported
+        self.events = []        # (key, value) reports not yet handed out by read()
+        self.power = None       # PWR when opened by network_receiver()
+
+    # -- finding the receiver
+    def _open(self, ip, mac=None):
+        try:
+            sock = socket.create_connection((ip, EISCP_PORT), timeout=0.7)
+        except OSError:
+            return False
+        if mac and mac_of(ip) not in ("", mac):
+            sock.close()            # another device has taken that address
+            return False
+        keepalive(sock)
+        self.sock = sock
+        return True
+
+    def connect(self):
+        if self.sock:
+            return
+        if self.host and self._open(self.host):
+            return
+        cached_ip, cached_mac = "", ""
+        try:
+            with open(CACHE_FILE) as f:
+                cached_ip, _, cached_mac = f.read().strip().partition(" ")
+        except OSError:
+            pass
+        if cached_ip and cached_ip != self.host and self._open(cached_ip, cached_mac or None):
+            return
+        found = discover_all()
+        if self.ident:
+            found = [r for r in found if r["id"].endswith(self.ident) or self.ident.endswith(r["id"])]
+        elif self.host:
+            found = []              # the configured address didn't answer: don't guess
+        if len(found) == 1 and self._open(found[0]["ip"]):
+            try:
+                with open(CACHE_FILE, "w") as f:
+                    f.write(f"{found[0]['ip']} {mac_of(found[0]['ip'])}")
+            except OSError:
+                pass
+            return
+        raise OSError("receiver not found on the network" if len(found) < 2 else
+                      "several receivers found; set RECEIVER_HOST or RECEIVER_ID")
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.buf = b""
+        self.state = {}
+
+    # -- talking to it
+    def _feed(self, chunk):
+        self.buf += chunk
+        msgs, self.buf = parse(self.buf)
+        for m in msgs:
+            if m.startswith("!1") and len(m) >= 5:
+                key, value = m[2:5], m[5:]
+                self.state[key] = value
+                self.events.append((key, value))
+
+    def read(self):
+        """Everything the receiver reported since the last read: [(key, value)]."""
+        if self.sock:
+            try:
+                self.sock.settimeout(0)
+                while True:
+                    chunk = self.sock.recv(4096)
+                    if not chunk:
+                        self.close()
+                        break
+                    self._feed(chunk)
+            except (BlockingIOError, socket.timeout):
+                pass
+            except OSError:
+                self.close()
+        events, self.events = self.events, []
+        return events
+
+    def send(self, cmd, pause=0.1):
+        for _ in range(2):
+            try:
+                self.connect()
+                self.sock.sendall(packet(cmd))
+                if pause:
+                    time.sleep(pause)
+                return True
+            except OSError:
+                self.close()
+        return False
+
+    def query(self, cmd, timeout=2.0):
+        try:
+            self.connect()
+            self.sock.settimeout(0.2)
+            self.sock.sendall(packet(cmd + "QSTN"))
+            seen = len(self.events)
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    chunk = self.sock.recv(4096)
+                    if not chunk:
+                        self.close()
+                        return None
+                    self._feed(chunk)
+                except socket.timeout:
+                    pass
+                for key, value in self.events[seen:]:
+                    if key == cmd:
+                        return value
+                seen = len(self.events)
+        except OSError:
+            self.close()
+        return None
+
+    def level(self):
+        return parse_level(self.state.get("MVL"))
+
+
+def network_receiver(conf):
+    """A connected Receiver if network control is on and the receiver answers."""
+    if not network_control(conf):
+        return None
+    rx = Receiver(conf)
+    # Generous timeout: on a new connection some models first send a burst of
+    # menu status lines, and a Wi-Fi link adds latency.
+    rx.power = rx.query("PWR", timeout=2.5)
+    if rx.power is None:
+        rx.close()
+        return None
+    return rx
+
+
+# ------------------------------------------------------------- HDMI-CEC ----
+
+def cec(*args):
+    """Run cec-ctl on the receiver's HDMI port; None if there is no CEC device."""
+    if not os.path.exists(CEC_DEV):
+        return None
+    import subprocess       # imported here: it costs ~0.4 s on a Pi 1
+    try:
+        return subprocess.run(["cec-ctl", "-d", CEC_DEV, *args], capture_output=True,
+                              text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def cec_setup(name):
+    """Register the Pi on HDMI-CEC as a playback device, unless it already is
+    (registering again makes the adapter unusable for a moment)."""
+    info = cec()
+    if info is None:
+        return False
+    if "(Playback Device" not in info or f"'{name}'" not in info:
+        cec("--playback", "--osd-name", name[:14])
+        time.sleep(1.5)     # let it claim a logical address
+    return True
+
+
+def cec_phys_addr():
+    for line in (cec() or "").splitlines():
+        if "Physical Address" in line:
+            addr = line.split(":", 1)[1].strip()
+            return None if addr.startswith("f.f") else addr
+    return None
+
+
+def cec_power():
+    """The receiver's power state over CEC: 'on', 'standby', 'to-on', ... or None."""
+    for _ in range(2):
+        for line in (cec("--to", AUDIO_SYSTEM, "--give-device-power-status") or "").splitlines():
+            if "pwr-state" in line:
+                return line.split(":", 1)[1].strip().split()[0]
+        time.sleep(0.5)
+    return None
+
+
+def hdmi_connected():
+    for path in glob.glob("/sys/class/drm/card*-HDMI-A-*/status"):
+        try:
+            with open(path) as f:
+                if f.read().strip() == "connected":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def wait_until(test, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if test():
+            return True
+        time.sleep(0.5)
+    return test()
+
+
+# ---------------------------------------------------------------- hooks ----
+
+def wake(conf):
+    """Playback is starting: get the receiver on and on the Pi's input.
+    shairport-sync holds the music until this returns, so every second here is
+    a second of silence after pressing play."""
+    want = conf.get("RECEIVER_INPUT", "")
+    rx = network_receiver(conf)
+
+    if rx and rx.power == "01" and want and rx.query("SLI") == want:
+        rx.close()
+        log("receiver already on and on this Pi's input")
+        notify_volumed("sync")
+        return
+
+    have_cec = cec_setup(conf.get("CEC_NAME") or "AirPlay")
+    if rx:
+        is_on = rx.power == "01"
+    else:
+        is_on = hdmi_connected() and have_cec and cec_power() == "on"
+
+    if not is_on:
+        # Network and CEC together: whichever the receiver hears first wins, and
+        # trying one after the other only adds delay.
+        sent = []
+        if rx and rx.send("PWR01"):
+            sent.append("network")
+        if have_cec:
+            # Addressed to the receiver only, so a TV on its output stays off.
+            cec("--to", AUDIO_SYSTEM, "--user-control-pressed", "ui-cmd=power-on-function")
+            cec("--to", AUDIO_SYSTEM, "--user-control-released")
+            sent.append("HDMI-CEC")
+        log(f"turning the receiver on ({' + '.join(sent) or 'no way to reach it'})")
+
+    # The Pi only offers HDMI audio once the receiver is on and the link is up.
+    if not wait_until(hdmi_connected, 15):
+        log("HDMI link still down; the receiver may not have turned on")
+
+    if have_cec:
+        addr = cec_phys_addr()
+        if addr:
+            cec("--active-source", f"phys-addr={addr}")
+            log(f"asked the receiver to switch to this Pi over HDMI-CEC ({addr})")
+    select(conf, rx)
+
+
+def select(conf, rx=None):
+    """Make sure the receiver is on the Pi's input (network check)."""
+    want = conf.get("RECEIVER_INPUT", "")
+    if rx is None:
+        rx = network_receiver(conf)
+    if not rx:
+        return
+    current = rx.query("SLI")
+    if want and current != want:
+        rx.send("SLI" + want)
+        was = f"input {current}" if current else "an unknown input"
+        log(f"switched the receiver from {was} to {want} over the network")
+    rx.close()
+    notify_volumed("sync")     # now that it's on the Pi's input, match the phone's volume
+
+
+def sleep_(conf):
+    if not flag(conf, "AUTO_STANDBY"):
+        log("idle: auto-standby is off; leaving the receiver on")
+        return
+    want = conf.get("RECEIVER_INPUT", "")
+    rx = network_receiver(conf)
+    if not rx or not want:
+        # Over CEC alone the Pi can't tell whether someone switched the receiver
+        # to another source, so it never turns the receiver off blind.
+        log("idle: can't confirm the receiver's input; leaving it on")
+        return
+    current = rx.query("SLI")
+    if rx.query("PWR") != "01":
+        log("idle: receiver already off")
+    elif current != want:
+        log(f"idle: receiver is on input {current}, not this Pi; leaving it on")
+    else:
+        cec("--to", AUDIO_SYSTEM, "--standby")
+        time.sleep(2)
+        if rx.query("PWR") == "01":
+            rx.send("PWR00")
+        log("idle: put the receiver in standby")
+    rx.close()
+
+
+# --------------------------------------------------------- volume sync ----
+
+def receiver_volume(airplay, vmin, vmax):
+    """AirPlay volume -> the receiver's volume number. AirPlay runs from 0.0 (top
+    of the phone's slider) to -30.0 (bottom); -144 means muted."""
+    if airplay < -30.0:
+        return 0
+    frac = (min(airplay, 0.0) + 30.0) / 30.0
+    return round(vmin + frac * (vmax - vmin))
+
+
+def airplay_volume(level, vmin, vmax):
+    """The receiver's volume number -> AirPlay volume (the inverse of
+    receiver_volume). Past either end of the range the phone's slider just sits
+    at that end."""
+    if level <= 0:
+        return -144.0
+    level = min(max(level, vmin), vmax)
+    return (level - vmin) / (vmax - vmin) * 30.0 - 30.0
+
+
+def notify_volumed(msg):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(msg.encode(), ("127.0.0.1", VOLUME_PORT))
+        s.close()
+    except OSError:
+        pass
+
+
+class VolumeSync:
+    """The decisions of the two-way volume sync, kept free of I/O so they can be
+    tested.
+
+    Each side echoes the other: shairport-sync reports a volume pushed to the
+    phone as if the phone had set it, and the receiver reports a level set over
+    the network as if its knob had turned. Both echoes are recognised by value
+    (within a few seconds) and dropped, so the two sides never chase each other,
+    while every genuine change acts at once."""
+
+    ECHO_SECONDS = 3.0
+
+    def __init__(self, vmin, vmax):
+        self.vmin, self.vmax = vmin, vmax
+        self.airplay = None     # where the phone's slider is, as far as we know
+        self.level = None       # the receiver's volume, as far as we know
+        self._pushed = []       # (AirPlay volume, time) sent to the phone
+        self._sent = []         # (level, time) set on the receiver, not yet confirmed
+
+    def _expire(self, now):
+        cutoff = now - self.ECHO_SECONDS
+        self._pushed = [p for p in self._pushed if p[1] >= cutoff]
+        self._sent = [s for s in self._sent if s[1] >= cutoff]
+
+    def from_phone(self, value, now):
+        """The AirPlay volume changed. Returns the receiver level to set, or None."""
+        self._expire(now)
+        if any(abs(value - v) < 0.01 for v, _ in self._pushed):
+            return None             # our own push to the phone, coming back
+        self.airplay = value
+        return receiver_volume(value, self.vmin, self.vmax)
+
+    def resync(self):
+        """The receiver just switched to the Pi: the level that matches the phone."""
+        if self.airplay is None:
+            return None
+        return receiver_volume(self.airplay, self.vmin, self.vmax)
+
+    def sent(self, level, now):
+        """A level was just set on the receiver; it will confirm it."""
+        self._sent.append((level, now))
+
+    def from_receiver(self, level, now, ours=True):
+        """The receiver reported its volume. Returns the AirPlay volume to push to
+        the phone, or None. ours: the receiver is on and on the Pi's input."""
+        self._expire(now)
+        self.level = level
+        for i, (sent, _) in enumerate(self._sent):
+            if sent == level:
+                del self._sent[:i + 1]  # confirmed (and anything older is moot)
+                return None
+        if not ours:
+            return None
+        if self.airplay is not None and receiver_volume(self.airplay, self.vmin, self.vmax) == level:
+            return None             # already where the phone's slider says
+        value = airplay_volume(level, self.vmin, self.vmax)
+        if self.airplay is not None and abs(value - self.airplay) < 0.01:
+            return None             # past the end of the range: slider already there
+        self.airplay = value
+        self._pushed.append((value, now))
+        return value
+
+
+class PhonePusher:
+    """Moves the phone's volume slider through shairport-sync's D-Bus interface,
+    which sends the phone an AirPlay 2 volume notification, as HomePods and AV
+    receivers do. Runs on its own thread: one call at a time, always with the
+    newest value, so spinning the knob never builds a backlog and never holds up
+    the receiver side."""
+
+    BUS = "org.gnome.ShairportSync"
+    PATH = "/org/gnome/ShairportSync"
+    IFACE = "org.gnome.ShairportSync.RemoteControl"
+
+    def __init__(self, say):
+        import threading
+        self.say = say
+        self.cond = threading.Condition()
+        self.pending = None
+        self.failing = False
+        threading.Thread(target=self._run, name="phone", daemon=True).start()
+
+    def push(self, value):
+        with self.cond:
+            self.pending = value
+            self.cond.notify()
+
+    def _caller(self):
+        """A function that makes the D-Bus call: in-process with dbus-python if
+        it's installed (a few ms), else through busctl (a process per call)."""
+        sys.path.append("/usr/lib/python3/dist-packages")   # -S leaves it out
+        try:
+            import dbus
+        except ImportError:
+            dbus = None
+        if dbus is not None:
+            bus = dbus.SystemBus()
+            proxy = []
+
+            def call(value):
+                for attempt in (1, 2):
+                    try:
+                        if not proxy:
+                            proxy.append(bus.get_object(self.BUS, self.PATH, introspect=False))
+                        proxy[0].SetAirplayVolume(dbus.Double(value), dbus_interface=self.IFACE,
+                                                  timeout=5)
+                        return
+                    except dbus.DBusException:
+                        proxy.clear()   # shairport-sync may have restarted
+                        if attempt == 2:
+                            raise
+            return call
+
+        def call(value):
+            import subprocess
+            r = subprocess.run(["busctl", "--", "call", self.BUS, self.PATH, self.IFACE,
+                                "SetAirplayVolume", "d", f"{value:.6f}"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode:
+                raise RuntimeError(r.stderr.strip() or f"busctl exited with {r.returncode}")
+        return call
+
+    def _run(self):
+        try:
+            call = self._caller()   # now, not on the first push: loading dbus takes ~0.7 s
+        except Exception:
+            call = None             # retried on the first push
+        while True:
+            with self.cond:
+                while self.pending is None:
+                    self.cond.wait()
+                value, self.pending = self.pending, None
+            start = time.monotonic()
+            try:
+                if call is None:
+                    call = self._caller()
+                call(value)
+                self.say(f"phone slider -> {value:.2f} "
+                         f"({(time.monotonic() - start) * 1000:.0f} ms)")
+                if self.failing:
+                    log("updating the phone's volume works again")
+                    self.failing = False
+            except Exception as e:  # keep the thread alive whatever happens
+                call = None
+                if not self.failing:
+                    log(f"can't update the phone's volume: {e}")
+                    self.failing = True
+
+
+def read_inbox(sock):
+    """Drain the volume inbox: (newest AirPlay volume or None, got a 'sync')."""
+    value, resync = None, False
+    while True:
+        try:
+            msg = sock.recv(64).decode("ascii", "replace").strip()
+        except (BlockingIOError, InterruptedError):
+            break
+        if msg == "sync":
+            resync = True
+        else:
+            try:
+                value = float(msg)
+            except ValueError:
+                pass
+    return value, resync
+
+
+def volumed(conf):
+    """Run forever, keeping the phone's volume slider and the receiver's own
+    volume in step, both ways, while the receiver is on the Pi's input:
+      phone -> receiver: shairport-sync runs airplay-avr-volume on every AirPlay
+        volume change, which passes it here over local UDP. A change made while
+        the receiver is off or elsewhere is kept for 20 s, and the wake and
+        select hooks send "sync" once the input is right.
+      receiver -> phone: the receiver reports knob and remote changes on the
+        open network connection; PhonePusher passes them to the phone."""
+    import select as io     # the stdlib module; select() above is the input switch
+    if not network_control(conf) or not flag(conf, "VOLUME_SYNC"):
+        log("volume sync is off (RECEIVER_CONTROL / VOLUME_SYNC); exiting")
+        return
+    vmin, vmax = number(conf, "VOLUME_MIN"), number(conf, "VOLUME_MAX")
+    if not 0 <= vmin < vmax:
+        raise ValueError(f"VOLUME_MIN ({vmin}) must be below VOLUME_MAX ({vmax})")
+    want = conf.get("RECEIVER_INPUT", "")
+    debug = flag(conf, "VOLUME_DEBUG")
+
+    def say(msg):
+        if debug:
+            log("volume: " + msg)
+
+    inbox = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    inbox.bind(("127.0.0.1", VOLUME_PORT))
+    inbox.setblocking(False)
+    sync = VolumeSync(vmin, vmax)
+    pusher = PhonePusher(say)
+    log(f"volume sync ready: phone slider <-> receiver volume {vmin}-{vmax}")
+
+    rx = None
+    next_connect = last_check = 0.0
+    want_level = None       # receiver level to set (phone -> receiver)
+    give_up = 0.0
+    busy_until = 0.0        # a level we set that the receiver hasn't confirmed yet
+
+    def ours():
+        return (rx is not None and rx.sock is not None
+                and rx.state.get("PWR") == "01"
+                and (not want or rx.state.get("SLI") == want))
+
+    while True:
+        now = time.monotonic()
+        # Keep a connection open: that's where the receiver reports knob changes.
+        if (rx is None or rx.sock is None) and now >= next_connect:
+            rx = Receiver(conf)
+            try:
+                rx.connect()
+                for key in ("PWR", "SLI", "MVL"):
+                    rx.query(key, timeout=1.5)
+                rx.events.clear()
+                sync.level = rx.level()
+                say(f"connected: power {rx.state.get('PWR')}, input {rx.state.get('SLI')}, "
+                    f"volume {sync.level}")
+            except OSError as e:
+                say(f"can't reach the receiver: {e}")
+                rx.close()
+            if rx.sock is None:
+                next_connect = time.monotonic() + 5
+
+        timeout = 5.0
+        if rx is None or rx.sock is None:
+            timeout = max(0.1, next_connect - now)
+        if want_level is not None:
+            # Waiting for the receiver to confirm the last level, or to come on.
+            timeout = min(0.6, max(0.0, busy_until - now)) if ours() else 0.25
+        if rx is not None and rx.events:
+            timeout = 0             # reports that arrived during a query
+        socks = [inbox] + ([rx.sock] if rx is not None and rx.sock else [])
+        ready, _, _ = io.select(socks, [], [], timeout)
+        now = time.monotonic()
+
+        # ---- phone -> receiver
+        if inbox in ready:
+            value, resync = read_inbox(inbox)
+            level = None
+            if value is not None:
+                level = sync.from_phone(value, now)
+                say(f"phone {value:.2f} -> receiver {level}" if level is not None
+                    else f"phone {value:.2f} (our own change coming back)")
+            elif resync:
+                level = sync.resync()
+            if level is not None:
+                want_level, give_up = level, now + 20
+
+        # ---- receiver -> phone
+        if rx is not None and (rx.events or (rx.sock and rx.sock in ready)):
+            for key, value in rx.read():
+                if key != "MVL":
+                    continue
+                busy_until = 0.0
+                level = parse_level(value)
+                if level is None:
+                    continue
+                push = sync.from_receiver(level, now, ours())
+                if push is not None:
+                    want_level = None       # the knob moved last, so it wins
+                    pusher.push(push)
+                    say(f"receiver {level} -> phone {push:.2f}")
+
+        # ---- set the receiver, one command at a time, always the newest level.
+        # It takes ~0.2 s to confirm each; sending faster only builds a queue.
+        if want_level is not None and now >= busy_until:
+            if ours():
+                if sync.level == want_level:
+                    want_level = None
+                elif rx.send(f"MVL{want_level:02X}", pause=0):
+                    sync.sent(want_level, now)
+                    busy_until = now + 0.6
+                    say(f"receiver -> {want_level}")
+                    want_level = None
+                # else the connection dropped: reconnect, then try again
+            elif now > give_up:
+                want_level = None           # off or on another input: leave it be
+            elif rx is not None and rx.sock and now - last_check > 1:
+                rx.query("PWR", timeout=1.0)    # it may just have turned on
+                rx.query("SLI", timeout=1.0)
+                last_check = time.monotonic()
+
+
+# ------------------------------------------------------------ configure ----
+
+def hdmi_device():
+    """The first HDMI output ALSA lists (the Pi's HDMI 0 on a Pi 4 or 5)."""
+    import subprocess
+    try:
+        out = subprocess.run(["aplay", "-L"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    devices = [line.strip() for line in out.splitlines() if line.startswith("hdmi:")]
+    for dev in devices:
+        if dev.startswith("hdmi:CARD=vc4hdmi"):
+            return dev
+    if devices:
+        return devices[0]
+    print("No HDMI audio device found (is the receiver on?); using hdmi:CARD=vc4hdmi,DEV=0.",
+          file=sys.stderr)
+    return "hdmi:CARD=vc4hdmi,DEV=0"
+
+
+def render_shairport_conf(conf, template, device):
+    """The shairport-sync.conf text for these settings."""
+    import string
+    name = conf.get("AIRPLAY_NAME", "").strip()
+    if '"' in name or "\\" in name:
+        raise ValueError('AIRPLAY_NAME can\'t contain " or \\')
+    try:
+        offset = float(conf.get("LATENCY_OFFSET") or 0)
+        idle = float(conf.get("IDLE_MINUTES") or 15)
+    except ValueError as e:
+        raise ValueError(f"bad number in settings: {e}") from None
+    # AirPlay 2 sends audio 2.0 s ahead; HDMI buffers 0.2 s of it.
+    if not -1.75 <= offset <= 1.0:
+        raise ValueError("LATENCY_OFFSET must be between -1.75 and 1.0 seconds")
+    if idle <= 0:
+        raise ValueError("IDLE_MINUTES must be more than 0")
+    if network_control(conf) and flag(conf, "VOLUME_SYNC"):
+        volume = ("  // The phone's slider sets the receiver's own volume (VOLUME_SYNC), so the Pi\n"
+                  "  // always sends full-level audio.\n"
+                  '  ignore_volume_control = "yes";\n'
+                  f'  run_this_when_volume_is_set = "{BIN_DIR}/airplay-avr-volume";')
+    else:
+        volume = "  // Volume: the Pi scales the audio itself (no network volume sync)."
+    return string.Template(template).substitute(
+        marker=MARKER,
+        name=(f'  name = "{name}";' if name
+              else "  // name: the Pi's hostname (set AIRPLAY_NAME to choose one)"),
+        offset=f"{offset:.2f}",
+        volume=volume,
+        device=device,
+        bindir=BIN_DIR,
+        idle=f"{idle * 60:.1f}",
+    )
+
+
+def configure(conf, restart=False):
+    with open(os.path.join(SHARE_DIR, "shairport-sync.conf.in")) as f:
+        template = f.read()
+    device = conf.get("AUDIO_DEVICE", "").strip() or hdmi_device()
+    text = render_shairport_conf(conf, template, device)
+    try:
+        with open(SHAIRPORT_CONF) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    if old and MARKER not in old:
+        backup = SHAIRPORT_CONF + time.strftime(".bak.%Y%m%d%H%M%S")
+        with open(backup, "w") as f:
+            f.write(old)
+        print(f"Saved the previous {SHAIRPORT_CONF} as {backup}")
+    tmp = SHAIRPORT_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SHAIRPORT_CONF)
+    print(f"Wrote {SHAIRPORT_CONF}: output {device}, latency offset "
+          f"{float(conf.get('LATENCY_OFFSET') or 0):+.2f} s, volume "
+          f"{'on the receiver' if 'ignore_volume_control' in text else 'on the Pi'}")
+    if restart:
+        import subprocess
+        subprocess.run(["systemctl", "restart", "shairport-sync"], check=False)
+        subprocess.run(["systemctl", "restart", "airplay-avr-volume"], check=False)
+        print("Restarted AirPlay.")
+    elif old != text:
+        print("Apply with:  sudo systemctl restart shairport-sync airplay-avr-volume")
+
+
+# ---------------------------------------------------- interactive tools ----
+
+def airplay_clients():
+    """How many AirPlay senders are connected (established TCP on port 7000)."""
+    count = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                for line in f.readlines()[1:]:
+                    parts = line.split()
+                    if (len(parts) > 3 and parts[3] == "01"
+                            and int(parts[1].rsplit(":", 1)[1], 16) == AIRPLAY_PORT):
+                        count += 1
+        except (OSError, ValueError, IndexError):
+            pass
+    return count
+
+
+def service_state(name):
+    import subprocess
+    try:
+        return subprocess.run(["systemctl", "is-active", name], capture_output=True,
+                              text=True, timeout=5).stdout.strip() or "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def status(conf):
+    print(f"airplay-avr {VERSION}")
+    clients = airplay_clients()
+    print(f"AirPlay:          shairport-sync {service_state('shairport-sync')}, "
+          f"{clients} sender{'s' if clients != 1 else ''} connected")
+    print(f"HDMI link:        {'connected' if hdmi_connected() else 'disconnected'}")
+    if cec_setup(conf.get("CEC_NAME") or "AirPlay"):
+        print(f"HDMI-CEC:         {CEC_DEV}, physical address "
+              f"{cec_phys_addr() or 'none (receiver off or link down)'}, "
+              f"receiver {cec_power() or 'not answering'}")
+    else:
+        print(f"HDMI-CEC:         no {CEC_DEV}")
+    if not network_control(conf):
+        print("Network control:  off (RECEIVER_CONTROL=none)")
+        return 0
+    rx = network_receiver(conf)
+    if not rx:
+        print("Network control:  receiver not reachable "
+              "(check RECEIVER_HOST, and that network standby is on)")
+        return 1
+    want = conf.get("RECEIVER_INPUT", "")
+    sli = rx.query("SLI")
+    mvl = parse_level(rx.query("MVL"))
+    where = rx.sock.getpeername()[0]
+    rx.close()
+    print(f"Network control:  receiver at {where}: power {'on' if rx.power == '01' else 'standby'}, "
+          f"input {sli or '?'}, volume {mvl if mvl is not None else '?'}")
+    if not want:
+        print(f"                  RECEIVER_INPUT is not set. If the receiver is on the Pi's "
+              f"input now, run:  sudo airplay-avr set RECEIVER_INPUT {sli or '<code>'}")
+    elif sli and sli != want:
+        print(f"                  (the Pi's input is {want})")
+    sync_on = flag(conf, "VOLUME_SYNC")
+    print(f"Volume sync:      "
+          + (f"{service_state('airplay-avr-volume')}, phone slider = receiver volume "
+             f"{number(conf, 'VOLUME_MIN')}-{number(conf, 'VOLUME_MAX')}" if sync_on else "off"))
+    return 0
+
+
+def discover_cmd(conf, save):
+    found = discover_all()
+    if not found:
+        print("No Onkyo / Integra / Pioneer receiver answered. Check that it's on the same "
+              "network and subnet as the Pi, and that network standby is on in its setup "
+              "menu (so it listens while off). Then set RECEIVER_HOST to its address.")
+        return 1
+    for r in found:
+        rx = Receiver({"RECEIVER_HOST": r["ip"]})
+        power, sli = rx.query("PWR", 2.0), rx.query("SLI", 1.0)
+        rx.close()
+        state = (f"on, input {sli}" if power == "01" else "standby") if power else "no reply"
+        print(f"{r['model']:<16} {r['ip']:<15}  id {r['id']}  ({state})")
+    if not save:
+        return 0
+    if len(found) > 1:
+        print("More than one receiver: set RECEIVER_HOST and RECEIVER_ID yourself, e.g.\n"
+              f"  sudo airplay-avr set RECEIVER_HOST {found[0]['ip']}")
+        return 1
+    set_setting(CONF_FILE, "RECEIVER_HOST", found[0]["ip"])
+    set_setting(CONF_FILE, "RECEIVER_ID", found[0]["id"])
+    print(f"Saved RECEIVER_HOST={found[0]['ip']} and RECEIVER_ID={found[0]['id']} in {CONF_FILE}")
+    return 0
+
+
+def main(argv):
+    global CEC_DEV
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if argv else 2
+    conf = load_conf()
+    CEC_DEV = conf.get("CEC_DEVICE") or "/dev/cec0"
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd in ("version", "--version"):
+            print(f"airplay-avr {VERSION}")
+        elif cmd == "wake":
+            wake(conf)
+        elif cmd == "select":
+            select(conf)
+        elif cmd == "sleep":
+            sleep_(conf)
+        elif cmd == "volumed":
+            volumed(conf)
+        elif cmd == "status":
+            return status(conf)
+        elif cmd == "discover":
+            return discover_cmd(conf, "--save" in args)
+        elif cmd == "configure":
+            configure(conf, restart="--restart" in args)
+        elif cmd == "set" and len(args) == 2:
+            set_setting(CONF_FILE, args[0], args[1])
+            print(f"{args[0]}={args[1]}  (apply with: sudo airplay-avr configure --restart)")
+        elif cmd == "send" and args:
+            rx = Receiver(conf)
+            ok = all(rx.send(a.upper()) for a in args)
+            rx.close()
+            return 0 if ok else 1
+        elif cmd == "query" and len(args) == 1:
+            value = Receiver(conf).query(args[0].upper())
+            print(value if value is not None else "no reply")
+            return 0 if value is not None else 1
+        else:
+            print(__doc__)
+            return 2
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:  # a hook failure must never block playback
+        log(f"{cmd} failed: {e}")
+        if cmd == "volumed":
+            return 1            # systemd restarts it
+        return 0 if cmd in ("wake", "select", "sleep") else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

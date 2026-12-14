@@ -1,0 +1,13 @@
+[Unit]
+Description=airplay-avr: rebuild nqptp and shairport-sync if upstream has fixes
+Documentation=https://github.com/randomodbuild/airplay-avr
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/local/bin/airplay-avr-idle
+ExecStart=/usr/local/bin/airplay-avr-update
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

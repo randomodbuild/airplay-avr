@@ -1,0 +1,30 @@
+// $marker from /etc/default/airplay-avr.
+// Don't edit this file: change the settings there, then run
+//   sudo airplay-avr configure --restart
+
+general = {
+$name
+  output_backend = "alsa";
+  interpolation = "vernier"; // light on the CPU; fine for a Pi 1 or Zero
+  // LATENCY_OFFSET: negative plays ahead of AirPlay's schedule, so play/pause
+  // respond sooner, at the cost of sync with other speakers and video.
+  audio_backend_latency_offset_in_seconds = $offset;
+$volume
+};
+
+alsa = {
+  output_device = "$device";
+  // Keep the HDMI audio running (silent) between tracks while a session is
+  // active, so the receiver doesn't need a moment to re-lock and clip the start
+  // of a song.
+  disable_standby_mode = "auto";
+};
+
+sessioncontrol = {
+  // Wake the receiver and switch it to the Pi before the music starts; after
+  // IDLE_MINUTES without playing, offer it standby (only if AUTO_STANDBY=yes).
+  run_this_before_entering_active_state = "$bindir/airplay-avr-wake";
+  run_this_after_exiting_active_state = "$bindir/airplay-avr sleep";
+  active_state_timeout = $idle;
+  wait_for_completion = "yes";
+};

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Exit 0 when AirPlay is idle: no sender connected and no sound playing.
+# Night jobs (updates, rebuilds) use it as an ExecCondition so they never run
+# while someone is listening.
+grep -qs RUNNING /proc/asound/card*/pcm*p/sub*/status && exit 1
+[ -z "$(ss -Htn state established '( sport = :7000 )' 2>/dev/null)" ]

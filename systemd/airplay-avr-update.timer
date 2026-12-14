@@ -1,0 +1,10 @@
+[Unit]
+Description=airplay-avr: weekly check for nqptp and shairport-sync fixes
+
+[Timer]
+OnCalendar=Sun *-*-* 02:30
+RandomizedDelaySec=20m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,20 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Shell syntax
+        run: |
+          for f in install.sh uninstall.sh bin/airplay-avr-update; do bash -n "$f"; done
+          for f in bin/airplay-avr-wake bin/airplay-avr-idle; do sh -n "$f"; done
+      - name: ShellCheck
+        run: shellcheck install.sh uninstall.sh bin/airplay-avr-update bin/airplay-avr-wake bin/airplay-avr-idle
+      - name: Build the volume hook
+        run: cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/airplay-avr-volume" src/airplay-avr-volume.c

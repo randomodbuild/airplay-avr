@@ -1,0 +1,21 @@
+[Unit]
+Description=airplay-avr: two-way volume sync between AirPlay and the AV receiver
+Documentation=https://github.com/randomodbuild/airplay-avr
+Wants=network-online.target
+After=network-online.target shairport-sync.service
+
+[Service]
+ExecStart=/usr/local/bin/airplay-avr volumed
+User=shairport-sync
+Restart=on-failure
+RestartSec=5
+# Volume changes should feel instant even while a Pi 1 is busy decoding.
+Nice=-5
+StateDirectory=airplay-avr
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

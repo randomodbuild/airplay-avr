@@ -1,0 +1,189 @@
+#!/bin/bash
+# airplay-avr-update: build nqptp and shairport-sync (with AirPlay 2) from source
+# and keep them current. Debian's shairport-sync package has no AirPlay 2, so
+# apt can't keep them up to date.
+#
+#   airplay-avr-update            rebuild whatever has new commits on its stable
+#                                 branch (run weekly by airplay-avr-update.timer)
+#   airplay-avr-update --check    only say what would be rebuilt
+#   airplay-avr-update --force    rebuild both now, even if nothing changed
+#   airplay-avr-update --install  first build and install (run by install.sh)
+#
+# Stays on the installed major version (a new major can need config changes).
+# Nothing is installed unless every build succeeds, and if the services don't
+# come back up on the new build, the previous binaries are put back.
+# Log: journalctl -t airplay-avr-update   Build output: /var/log/airplay-avr-update-*.log
+set -uo pipefail
+
+SRC=/usr/local/src
+BIN=/usr/local/bin
+MODE="${1:-}"
+STATE=.airplay-avr-built     # commit last installed, kept in each source dir
+FLAGS=.airplay-avr-flags     # configure flags of the installed build
+BAD=.airplay-avr-bad         # commit that built but didn't run; not retried
+
+# name | repository | stable branch | configure flags
+REPOS=(
+  "nqptp|https://github.com/mikebrady/nqptp.git|main|--with-systemd-startup"
+  "shairport-sync|https://github.com/mikebrady/shairport-sync.git|master|--sysconfdir=/etc --with-alsa --with-soxr --with-avahi --with-ssl=openssl --with-systemd-startup --with-airplay-2 --with-dbus-interface"
+)
+
+log() { echo "$*"; logger -t airplay-avr-update -- "$*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+case "$MODE" in ""|--check|--force|--install) ;; *) die "unknown option: $MODE" ;; esac
+
+busy() { ! "$BIN/airplay-avr-idle"; }   # someone is listening
+
+build() {  # name flags -> configure and compile in $SRC/name, output to its log
+  local dir="$SRC/$1" flags="$2"
+  log "$1: building (this is slow on a Pi 1 or Zero)"
+  (
+    set -e
+    cd "$dir" || exit 1
+    autoreconf -fi
+    # shellcheck disable=SC2086
+    CFLAGS="-O3" ./configure $flags
+    make clean || true
+    make
+  ) > "/var/log/airplay-avr-update-$1.log" 2>&1 \
+    || { log "$1: build FAILED (see /var/log/airplay-avr-update-$1.log)"; return 1; }
+}
+
+describe() { git -C "$SRC/$1" describe --tags "$2" 2>/dev/null || echo "${2:0:8}"; }
+
+# --- first install ------------------------------------------------------------
+if [ "$MODE" = --install ]; then
+  mkdir -p "$SRC"
+  for entry in "${REPOS[@]}"; do
+    IFS='|' read -r name url branch flags <<<"$entry"
+    dir="$SRC/$name"
+    if [ -d "$dir/.git" ]; then
+      git -C "$dir" fetch --quiet --tags origin "$branch" || die "can't reach GitHub for $name"
+      git -C "$dir" checkout --quiet "$branch" && git -C "$dir" reset --quiet --hard "origin/$branch"
+    else
+      git clone --quiet --branch "$branch" "$url" "$dir" || die "can't download $name"
+    fi
+    build "$name" "$flags" || exit 1
+    make -C "$dir" install >> "/var/log/airplay-avr-update-$name.log" 2>&1 \
+      || die "$name: make install failed (see /var/log/airplay-avr-update-$name.log)"
+    git -C "$dir" rev-parse HEAD > "$dir/$STATE"
+    echo "$flags" > "$dir/$FLAGS"
+    rm -f "$dir/$BAD"
+    log "$name: installed $(describe "$name" HEAD)"
+    if [ "$name" = nqptp ]; then
+      systemctl daemon-reload
+      systemctl enable nqptp && systemctl restart nqptp
+    fi
+  done
+  systemctl daemon-reload
+  systemctl enable shairport-sync
+  exit 0
+fi
+
+# --- what changed upstream ----------------------------------------------------
+declare -A OLD NEW
+TODO=()
+for entry in "${REPOS[@]}"; do
+  IFS='|' read -r name _ branch flags <<<"$entry"
+  dir="$SRC/$name"
+  [ -d "$dir/.git" ] || die "$dir is missing; run install.sh first"
+  git -C "$dir" fetch --quiet --tags origin "$branch" || die "can't reach GitHub for $name"
+  old="$(cat "$dir/$STATE" 2>/dev/null || git -C "$dir" rev-parse HEAD)"
+  new="$(git -C "$dir" rev-parse "origin/$branch")"
+  OLD[$name]=$old; NEW[$name]=$new
+  built_flags="$(cat "$dir/$FLAGS" 2>/dev/null || echo "$flags")"
+  if [ "$old" = "$new" ] && [ "$built_flags" = "$flags" ] && [ "$MODE" != --force ]; then
+    log "$name: up to date ($(describe "$name" "$old"))"
+    continue
+  fi
+  if [ "$new" = "$(cat "$dir/$BAD" 2>/dev/null)" ] && [ "$MODE" != --force ]; then
+    log "$name: skipping ${new:0:8}, which failed to run last time; waiting for the next fix"
+    continue
+  fi
+  m_old="$(git -C "$dir" describe --tags --abbrev=0 --match '[0-9]*' "$old" 2>/dev/null | grep -oE '^[0-9]+')"
+  m_new="$(git -C "$dir" describe --tags --abbrev=0 --match '[0-9]*' "$new" 2>/dev/null | grep -oE '^[0-9]+')"
+  if [ -n "$m_old" ] && [ "$m_old" != "$m_new" ]; then
+    log "$name: version $m_new.x is out; staying on $m_old.x (upgrade by hand: --force)"
+    continue
+  fi
+  log "$name: $(describe "$name" "$old") -> $(describe "$name" "$new")"
+  TODO+=("$entry")
+done
+
+[ ${#TODO[@]} -gt 0 ] || { log "nothing to rebuild"; exit 0; }
+[ "$MODE" = --check ] && exit 0
+
+restore_sources() {
+  for e in "${TODO[@]}"; do
+    IFS='|' read -r n _ _ _ <<<"$e"
+    git -C "$SRC/$n" reset --quiet --hard "${OLD[$n]}"
+  done
+}
+
+# --- build everything first; install nothing unless all builds succeed --------
+for entry in "${TODO[@]}"; do
+  IFS='|' read -r name _ branch flags <<<"$entry"
+  git -C "$SRC/$name" checkout --quiet "$branch"
+  git -C "$SRC/$name" reset --quiet --hard "${NEW[$name]}"
+  build "$name" "$flags" || { log "nothing installed"; restore_sources; exit 1; }
+done
+
+# --- don't cut off someone who's listening ------------------------------------
+if busy; then
+  log "waiting for AirPlay to be free before installing"
+  for _ in $(seq 360); do busy || break; sleep 10; done
+  if busy; then
+    log "AirPlay still in use after an hour; not installing this time"
+    restore_sources
+    exit 0
+  fi
+fi
+
+# --- install, keeping the old binaries for a rollback ------------------------
+for entry in "${TODO[@]}"; do
+  IFS='|' read -r name _ _ _ <<<"$entry"
+  cp -a "$BIN/$name" "$BIN/$name.prev"     # -a keeps nqptp's port capability
+  make -C "$SRC/$name" install >> "/var/log/airplay-avr-update-$name.log" 2>&1 \
+    || die "$name: make install failed"
+done
+
+systemctl daemon-reload
+systemctl restart nqptp
+systemctl restart shairport-sync
+since="$(systemctl show -p ActiveEnterTimestampMonotonic --value shairport-sync)"
+sleep 30
+
+healthy=1
+for svc in nqptp shairport-sync; do systemctl is-active --quiet "$svc" || healthy=0; done
+# A crash loop shows up as a newer start time than the restart above.
+[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value shairport-sync)" = "$since" ] || healthy=0
+"$BIN/shairport-sync" -V >/dev/null 2>&1 || healthy=0
+
+if [ "$healthy" = 1 ]; then
+  for entry in "${TODO[@]}"; do
+    IFS='|' read -r name _ _ flags <<<"$entry"
+    echo "${NEW[$name]}" > "$SRC/$name/$STATE"
+    echo "$flags" > "$SRC/$name/$FLAGS"
+  done
+  log "updated and running: shairport-sync $("$BIN/shairport-sync" -V 2>&1 | cut -d- -f1), nqptp $(describe nqptp HEAD)"
+  exit 0
+fi
+
+log "the new build did not come up; putting the previous version back"
+for entry in "${TODO[@]}"; do
+  IFS='|' read -r name _ _ _ <<<"$entry"
+  cp -a "$BIN/$name.prev" "$BIN/$name"
+  echo "${NEW[$name]}" > "$SRC/$name/$BAD"
+done
+restore_sources
+systemctl restart nqptp
+systemctl restart shairport-sync
+sleep 10
+if systemctl is-active --quiet shairport-sync; then
+  log "rolled back; the previous version is running"
+else
+  log "ERROR: rolled back, but shairport-sync still isn't running"
+fi
+exit 1
